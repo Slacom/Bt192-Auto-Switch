@@ -2,9 +2,14 @@
 /*
 !/.gitignore
 !/.gitattributes
+!/.agents/
 !/README.md
 !/文档/
 !/构建脚本/
+
+/.agents/*
+!/.agents/environment.json
+!/.agents/setup-android-env.sh
 
 /文档/*
 !/文档/仓库使用与验证边界.md
