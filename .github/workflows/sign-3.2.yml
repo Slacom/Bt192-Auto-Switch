@@ -1,0 +1,99 @@
+name: Sign BT192 3.2 draft
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: Numeric GitHub release ID of the unpublished v3.2 draft
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bt192-sign-3-2
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    if: github.repository == 'Slacom/Bt192-Auto-Switch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      DRAFT_ID: ${{ inputs.release_id }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the draft and both fixed APK digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$DRAFT_ID" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" > draft.json
+          jq -e '.draft == true and .tag_name == "v3.2"' draft.json >/dev/null
+          for edition in Classic LiquidGlass; do
+            file="BT192-3.2-$edition-unsigned.apk"
+            asset=$(jq -er --arg name "$file" '.assets[] | select(.name == $name and .state == "uploaded") | .id' draft.json)
+            [[ "$asset" =~ ^[1-9][0-9]*$ ]]
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset" > "$file"
+          done
+          sha256sum --check --strict <<'DIGESTS'
+          2050bb25b963c8ebddb19e21b8c6a400492cdc56abefdd8daaad3e242efabc56  BT192-3.2-Classic-unsigned.apk
+          955732362ff504a8368989b441c3e77236233d5cdeaad40a857586294278a3ff  BT192-3.2-LiquidGlass-unsigned.apk
+          DIGESTS
+
+      - name: Sign and verify against the v3.1 release certificate
+        env:
+          STORE_B64: ${{ secrets.BT192_SIGNING_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.BT192_SIGNING_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.BT192_SIGNING_KEY_ALIAS }}
+          CERT_SHA256: ${{ secrets.BT192_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "$STORE_B64" && -n "$STORE_PASSWORD" && -n "$KEY_ALIAS" ]]
+          pin=6ac52c50faeea14dc2fca63bb411f6fde0a769fbf07d28caf15a12719794a7e9
+          configured=$(printf '%s' "$CERT_SHA256" | tr -d '[:space:]:' | tr 'A-F' 'a-f')
+          [[ "$configured" == "$pin" ]] || { echo "Unexpected signing certificate setting"; exit 1; }
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          key=$(mktemp "$RUNNER_TEMP/bt192.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "$STORE_B64" | tr -d '[:space:]' | base64 --decode > "$key"
+          unset STORE_B64
+          actual=$(keytool -exportcert -keystore "$key" -storetype PKCS12 -alias "$KEY_ALIAS" -storepass:env STORE_PASSWORD | sha256sum | cut -d' ' -f1)
+          [[ "$actual" == "$pin" ]] || { echo "Wrong signing key"; exit 1; }
+          mkdir signed
+          for edition in Classic LiquidGlass; do
+            input="BT192-3.2-$edition-unsigned.apk"
+            output="signed/BT192-Switch-3.2-$edition.apk"
+            "$tools/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:STORE_PASSWORD --key-pass env:STORE_PASSWORD --v4-signing-enabled false \
+              --out "$output" "$input"
+            cert=$("$tools/apksigner" verify --print-certs "$output" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}')
+            [[ "$cert" == "$pin" ]]
+            "$tools/zipalign" -c -P 16 4 "$output"
+            "$tools/aapt2" dump badging "$output" | grep "^package: name='bt192.auto' versionCode='103' versionName='3.2' " >/dev/null
+          done
+          cd signed
+          sha256sum ./*.apk > BT192-3.2-SHA256SUMS.txt
+
+      - name: Add only verified outputs to the existing draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd signed
+          files=(BT192-Switch-3.2-Classic.apk BT192-Switch-3.2-LiquidGlass.apk BT192-3.2-SHA256SUMS.txt)
+          for file in "${files[@]}"; do
+            gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" | jq -e --arg name "$file" \
+              '.draft == true and .tag_name == "v3.2" and all(.assets[]; .name != $name)' >/dev/null
+          done
+          for file in "${files[@]}"; do
+            gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" | jq -e '.draft == true and .tag_name == "v3.2"' >/dev/null
+            curl --fail --silent --show-error -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: application/octet-stream" --data-binary "@$file" \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID/assets?name=$file" \
+              | jq -e --arg name "$file" '.state == "uploaded" and .name == $name' >/dev/null
+          done
